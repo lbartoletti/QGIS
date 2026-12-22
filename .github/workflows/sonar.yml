@@ -1,0 +1,87 @@
+name: SonarQube
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+  pull_request:
+    types: [opened, synchronize, reopened]
+jobs:
+  build:
+    name: Analyze
+    runs-on: ubuntu-latest
+    # The scanner needs the compiler and the headers referenced by compile_commands.json.
+    # Pinned: new system headers would invalidate the analysis cache, and a full analysis exceeds the 6 hours limit.
+    container: qgis/qgis3-build-deps-ubuntu-qt6@sha256:566b68b0c257fd4d52de95f53748d329c2e2bc9ea877485aee357fcd7fe6fea5
+    env:
+      # Without a UTF-8 locale, the scanner fails on non-ASCII file names
+      LANG: C.UTF-8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
+      - name: Cache SonarQube packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar-container
+          restore-keys: ${{ runner.os }}-sonar-container
+      - name: Configure QGIS
+        shell: bash
+        run: |
+          # The workspace belongs to the runner user, not to the container's root
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=/usr/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DENABLE_UNITY_BUILDS=OFF \
+            -DUSE_PRECOMPILED_HEADERS=OFF \
+            -DUSE_CCACHE=OFF \
+            -DENABLE_TESTS=OFF \
+            -DWITH_3D=ON \
+            -DWITH_BINDINGS=ON \
+            -DWITH_CUSTOM_WIDGETS=ON \
+            -DWITH_GEOGRAPHICLIB=ON \
+            -DWITH_GRASS8=ON \
+            -DWITH_GRASS_PLUGIN=ON \
+            -DGRASS_PREFIX8="$(grass --config path)" \
+            -DWITH_HANA=ON \
+            -DWITH_INTERNAL_SPATIALINDEX=ON \
+            -DWITH_ORACLE=ON \
+            -DORACLE_INCLUDEDIR=/instantclient_21_16/sdk/include/ \
+            -DORACLE_LIBDIR=/instantclient_21_16/ \
+            -DWITH_PDAL=OFF \
+            -DWITH_PDF4QT=OFF \
+            -DWITH_QSPATIALITE=ON \
+            -DWITH_QTSERIALPORT=ON \
+            -DWITH_QUICK=ON \
+            -DWITH_SERVER=ON \
+            -DWITH_SFCGAL=ON \
+            -DWITH_STAGED_PLUGINS=ON
+      - name: Generate sources
+        shell: bash
+        run: |
+          # The analysis needs the generated files (uic, moc, bison, flex, protobuf...) but no object file.
+          # Building these targets would compile the libraries they depend on, so run only their generators.
+          ninja -C build -t targets all \
+            | sed -n -E 's/^([^:]*(_autogen|\.(h|hpp|c|cc|cpp|cxx))): CUSTOM_COMMAND$/\1/p' \
+            | grep -v -E '^(/|python/)' > build/generated-targets.txt
+          xargs ninja -C build -t commands < build/generated-targets.txt \
+            | grep -v -E '/usr/bin/clang|/(llvm-)?ar |cmake_symlink_library' > build/generate.sh
+          wc -l build/generated-targets.txt build/generate.sh
+          bash -e build/generate.sh
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          # The analysis can outlast the 120 minutes limit of sonarqube-auth-action tokens
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=lbartoletti
+            -Dsonar.projectKey=lbartoletti_QGIS
+            -Dsonar.scanner.responseTimeout=600
+            -Dsonar.scanner.socketTimeout=600
